@@ -413,6 +413,17 @@ impl StatefulServicePartitionDriver {
             primary
                 .build_replica(replica_info, cancellation_token)
                 .await?;
+            // SF calls replicator.change_role before replica.change_role.
+            // Without this, the secondary's replicator stays in IdleSecondary,
+            // causing incorrect metadata state (e.g. broken quorum calculations).
+            let secondary_replicator = replicators.get(id).unwrap();
+            secondary_replicator
+                .change_role(
+                    epoch.clone(),
+                    mssf_core::types::ReplicaRole::ActiveSecondary,
+                    SimpleCancelToken::new_boxed(),
+                )
+                .await?;
             // change role to active secondary after successful build.
             replica
                 .change_role(
@@ -507,11 +518,14 @@ impl StatefulServicePartitionDriver {
             );
         }
 
-        // Change primary to active secondary
+        // Change primary to active secondary.
+        // Use tracked primary index instead of hardcoding to 1,
+        // so delete works correctly after failover changes the primary.
+        let primary_idx = self.partition_state.primary_index;
         let primary = self
             .partition_state
             .replica_states
-            .get_mut(&1)
+            .get_mut(&primary_idx)
             .expect("Primary replica not found");
 
         let cancellation_token = mssf_core::sync::SimpleCancelToken::new_boxed();
@@ -532,7 +546,19 @@ impl StatefulServicePartitionDriver {
             .await?;
 
         // change role to none for all replicas
-        for state in self.partition_state.replica_states.values_mut() {
+        for (id, state) in self.partition_state.replica_states.iter_mut() {
+            // SF calls update_epoch on secondaries before change_role(None)
+            // to ensure the secondary's epoch is current before teardown.
+            // The (former) primary already received the epoch via its change_role call.
+            if *id != primary_idx {
+                state
+                    .replicator
+                    .update_epoch(
+                        self.partition_state.epoch.clone(),
+                        SimpleCancelToken::new_boxed(),
+                    )
+                    .await?;
+            }
             let cancellation_token = mssf_core::sync::SimpleCancelToken::new_boxed();
             state
                 .replica
@@ -705,6 +731,16 @@ impl StatefulServicePartitionDriver {
             .build_replica(replica_info.clone(), SimpleCancelToken::new_boxed())
             .await?;
 
+        // SF calls replicator.change_role before replica.change_role.
+        // Without this, the secondary's replicator stays in IdleSecondary,
+        // causing incorrect metadata state (e.g. broken quorum calculations).
+        replctr
+            .change_role(
+                self.partition_state.epoch.clone(),
+                mssf_core::types::ReplicaRole::ActiveSecondary,
+                SimpleCancelToken::new_boxed(),
+            )
+            .await?;
         // change role to active secondary after successful build.
         replica
             .change_role(
